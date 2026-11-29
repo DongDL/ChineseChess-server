@@ -69,6 +69,7 @@ export function createApp({
   // Logger Pino dùng chung. index.js luôn truyền logger thật; mặc định này (im lặng) chỉ
   // dùng khi gọi createApp mà không truyền logger — chủ yếu trong test, để output test sạch.
   logger = createLogger(process.env, { level: 'silent' }),
+  bots = null, // BotManager (src/bot/bot-manager.js) hoặc null = không có bot; close() sẽ dispose nó
   gameServerOptions = {}, // ghi đè tuỳ chọn của GameServer (ghép trận, đồng hồ...) — chủ yếu cho test
 } = {}) {
   let gameServer;
@@ -132,8 +133,10 @@ export function createApp({
     log: logger,
     ratingOf: async (userId, variant = 'xiangqi') => (await store.getRating(userId, variant))?.rating ?? null,
     ...(clockLimits ? { clockLimits } : {}),
+    bots,
     ...gameServerOptions,
   });
+  gameServer.bots?.attach?.(gameServer);
   gameServer.attach();
 
   // Dọn định kỳ: phiên/state/mã hết hạn, và lịch sử đăng nhập quá hạn lưu trữ (có chứa IP nên không giữ vô hạn).
@@ -158,6 +161,12 @@ export function createApp({
     close: async () => {
       clearInterval(maintenance);
       gameServer.dispose();
+      // Dọn mọi bot và đóng tiến trình Pikafish. Lỗi ở đây không được chặn việc tắt server.
+      try {
+        await gameServer.bots?.dispose();
+      } catch (err) {
+        logger.error({ err }, 'Lỗi khi dọn bot');
+      }
       await recorder.drain(); // đảm bảo các ván vừa kết thúc đã được lưu
       // io.close() chỉ biết httpServer (server nó được gắn vào), nên phải tự đóng server HTTPS.
       if (httpsServer?.listening) {

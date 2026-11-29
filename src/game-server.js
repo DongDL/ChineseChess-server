@@ -82,9 +82,11 @@ export function cleanChat(raw) {
 export class GameServer {
   constructor(io, {
     graceMs = 60_000, sweepMs = 60_000, clockLimits = DEFAULT_CLOCK_LIMITS, authService = null, recorder = null,
-    ratingOf = null, matchmaking = {}, matchTickMs = 2000, now = Date.now, log = console,
+    ratingOf = null, matchmaking = {}, matchTickMs = 2000, now = Date.now, log = console, bots = null,
   } = {}) {
     this.log = log; // logger Pino (hoặc console) cho sự kiện socket và lỗi
+    // BotManager (src/bot/bot-manager.js) hoặc null. Mọi chỗ gọi đều dùng `this.bots?.` nên null = không có bot.
+    this.bots = bots;
     this.ratingOf = ratingOf; // async (userId) => Elo hiện tại, dùng để ghép trận theo Elo (null: mọi tài khoản coi như 1500)
     this.matchmaking = { ...MATCHMAKING_DEFAULTS, ...matchmaking };
     this.matchTickMs = matchTickMs;
@@ -397,15 +399,29 @@ export class GameServer {
     if (!room) return reply(fail('not_in_room'));
     if (expectedVariant && room.variant !== expectedVariant) return reply(fail('wrong_variant'));
     if (room.status !== 'waiting') return reply(fail('not_waiting'));
-    if (!room.isFull) return reply(fail('opponent_missing'));
-    const side = room.sideOf(playerId);
+    const result = this.markReady(room, room.sideOf(playerId), reply);
+    if (!result.ok) reply(result);
+  }
+
+  /**
+   * Đánh dấu một phe sẵn sàng (dùng chung cho người thật và bot). Đủ cả hai thì bắt đầu ván, ngược lại phát trạng thái.
+   * `onAccepted(result)` (nếu có) được gọi NGAY TRƯỚC khi phát sự kiện, để handler trả lời socket đúng thứ tự cũ
+   * (phản hồi trước, `game:start` sau). Trả về `{ ok: true, ... }` hoặc `{ ok: false, error }` (khi lỗi không gọi `onAccepted`).
+   */
+  markReady(room, side, onAccepted = null) {
+    if (room.status !== 'waiting') return fail('not_waiting');
+    if (!room.isFull) return fail('opponent_missing');
     room.ready[side] = true;
     if (room.allReady) {
-      reply(ok());
-      return this.startGame(room);
+      const result = ok();
+      onAccepted?.(result);
+      this.startGame(room);
+      return result;
     }
-    reply(ok({ state: room.toState(side) }));
-    return this.emitState(room);
+    const result = ok({ state: room.toState(side) });
+    onAccepted?.(result);
+    this.emitState(room);
+    return result;
   }
 
   /** Gửi trạng thái phòng cho hai người chơi và khán giả. */
@@ -461,6 +477,8 @@ export class GameServer {
       this.stopSpectating(playerId);
 
       const entry = { playerId, key, variant, timeControl, rating, joinedAt: this.now() };
+      // Cờ Tướng + bot đang bật: hẹn giờ cho bot vào nếu tới hạn mà vẫn chờ một mình (xem matchTick).
+      if (variant === VARIANT.XIANGQI && this.bots?.enabled) entry.botAt = this.bots.pickDeadline(this.now());
       this.queue.push(entry);
       const room = this.matchEntry(entry);
       const responseVariant = variant === VARIANT.JIEQI ? { variant } : {};
@@ -555,6 +573,24 @@ export class GameServer {
       const room = this.matchEntry(entry);
       if (room) this.announce(room);
     }
+    this.botTick();
+  }
+
+  /**
+   * Cho bot vào với người đã chờ tới hạn `entry.botAt` mà vẫn ĐỨNG MỘT MÌNH trong hàng đợi cùng `entry.key`.
+   * Có người thật cùng khoá thì để cơ chế ghép người-người xử lý. Gọi cuối matchTick (độ phân giải = matchTickMs).
+   */
+  botTick() {
+    if (!this.bots) return;
+    const now = this.now();
+    for (const entry of [...this.queue]) {
+      if (entry.botAt === undefined || entry.botAt > now) continue;
+      if (!this.queue.includes(entry)) continue;
+      if (this.queue.some((e) => e !== entry && e.key === entry.key)) continue;
+      if (!this.bots.canStart()) return;
+      const room = this.bots.startFor(entry);
+      if (room) this.announce(room);
+    }
   }
 
   startGame(room) {
@@ -568,6 +604,8 @@ export class GameServer {
     // room.clock?.start(SIDE.RED);
     this.scheduleFlag(room);
     this.emitState(room);
+    // Sau swapSeats nên phe của bot đã chốt.
+    this.bots?.onRoomChanged(room, 'started');
   }
 
   /** Hẹn giờ phát hiện bên đang chạy hết giờ. Đồng hồ do SERVER tính, không tin client. */
@@ -629,6 +667,7 @@ export class GameServer {
 
   /** Xoá phòng; khán giả còn lại được báo để app đóng màn hình xem. */
   dropRoom(room) {
+    this.bots?.release(room); // idempotent: phòng đang chờ có bot bị xoá cũng dọn bot
     for (const pid of [...room.spectators.keys()]) {
       this.sockets.get(pid)?.emit('spectate:closed', { roomId: room.id });
       this.stopSpectating(pid);
@@ -726,8 +765,20 @@ export class GameServer {
   handleMove(socket, payload, reply, expectedVariant = null) {
     const ctx = this.playing(socket, reply, expectedVariant);
     if (!ctx) return;
-    const { room, side } = ctx;
-    if (room.game.turn !== side) return reply(fail('not_your_turn'));
+    const result = this.performMove(ctx.room, ctx.side, payload.from, payload.to, reply);
+    if (!result.ok) reply(result);
+  }
+
+  /**
+   * Đi một nước cho `side` trong `room` (dùng chung cho người thật và bot). Kiểm lượt, đồng hồ, toạ độ và luật bằng
+   * engine của server; hợp lệ thì phát nước đi cho phòng và kết thúc ván nếu nước đó kết thúc ván.
+   * `from`/`to` là `{ col, row }` chưa tin cậy (được kiểm bằng parsePos). `onAccepted(result)` (nếu có) được gọi ngay
+   * sau khi phát nước đi và TRƯỚC khi kết thúc ván, giữ đúng thứ tự cũ: `game:move` → phản hồi → `game:over`.
+   * Trả `{ ok: true }` hoặc `{ ok: false, error }` (khi lỗi không gọi `onAccepted`).
+   */
+  performMove(room, side, from, to, onAccepted = null) {
+    if (room.status !== 'playing') return fail('not_playing');
+    if (room.game.turn !== side) return fail('not_your_turn');
 
     // Nước đi đầu tiên: bắt đầu đồng hồ
     const isFirstMove = room.game.history.length === 0;
@@ -739,15 +790,15 @@ export class GameServer {
       room.clock.tick();
       if (room.clock.isExpired(side)) {
         this.finish(room, opposite(side), 'timeout');
-        return reply(fail('time_expired'));
+        return fail('time_expired');
       }
     }
 
-    const from = parsePos(payload.from);
-    const to = parsePos(payload.to);
-    if (!from || !to) return reply(fail('bad_payload'));
-    const record = room.game.play(from, to);
-    if (!record) return reply(fail('illegal_move'));
+    const fromPos = parsePos(from);
+    const toPos = parsePos(to);
+    if (!fromPos || !toPos) return fail('bad_payload');
+    const record = room.game.play(fromPos, toPos);
+    if (!record) return fail('illegal_move');
 
     room.moveTimes.push(Date.now() - room.startedAt);
     room.clock?.press();
@@ -781,9 +832,11 @@ export class GameServer {
         givesCheck: record.givesCheck,
       });
     }
-    reply(ok());
+    const result = ok();
+    onAccepted?.(result);
     if (room.game.isOver) this.finish(room, room.game.result, room.game.endReason);
-    return undefined;
+    else this.bots?.onRoomChanged(room, 'moved');
+    return result;
   }
 
   handleResign(socket, reply, expectedVariant = null) {
@@ -796,29 +849,46 @@ export class GameServer {
   handleDrawOffer(socket, reply, expectedVariant = null) {
     const ctx = this.playing(socket, reply, expectedVariant);
     if (!ctx) return;
-    const { room, side } = ctx;
-    if (room.drawOfferFrom === side) return reply(fail('already_offered'));
+    reply(this.offerDraw(ctx.room, ctx.side));
+  }
+
+  /**
+   * `side` xin hoà. Nếu đối phương đang xin hoà thì coi như đồng ý (kết thúc ván hoà). Sự kiện được phát trước,
+   * kết quả trả về để handler phản hồi sau, giữ thứ tự cũ. Trả `{ ok: true }` hoặc `{ ok: false, error }`.
+   */
+  offerDraw(room, side) {
+    if (room.status !== 'playing') return fail('not_playing');
+    if (room.drawOfferFrom === side) return fail('already_offered');
     if (room.drawOfferFrom === opposite(side)) {
       this.finish(room, 'draw', 'agreement');
-      return reply(ok());
+      return ok();
     }
     room.drawOfferFrom = side;
     this.io.to(room.id).emit(room.variant === VARIANT.JIEQI ? 'jieqi:draw_offered' : 'game:draw:offered', { roomId: room.id, from: side });
-    return reply(ok());
+    this.bots?.onRoomChanged(room, 'draw_offered');
+    return ok();
   }
 
   handleDrawRespond(socket, payload, reply, expectedVariant = null) {
     const ctx = this.playing(socket, reply, expectedVariant);
     if (!ctx) return;
-    const { room, side } = ctx;
-    if (room.drawOfferFrom !== opposite(side)) return reply(fail('no_draw_offer'));
-    if (payload.accept === true) {
+    reply(this.respondDraw(ctx.room, ctx.side, payload.accept === true));
+  }
+
+  /**
+   * `side` trả lời lời xin hoà của đối phương (dùng chung cho người thật và bot). Chỉ `accept === true` mới là đồng ý.
+   * Trả `{ ok: true }` hoặc `{ ok: false, error }`.
+   */
+  respondDraw(room, side, accept) {
+    if (room.status !== 'playing') return fail('not_playing');
+    if (room.drawOfferFrom !== opposite(side)) return fail('no_draw_offer');
+    if (accept === true) {
       this.finish(room, 'draw', 'agreement');
     } else {
       room.drawOfferFrom = null;
       this.io.to(room.id).emit(room.variant === VARIANT.JIEQI ? 'jieqi:draw_declined' : 'game:draw:declined', { roomId: room.id, by: side });
     }
-    return reply(ok());
+    return ok();
   }
 
   /** Kết thúc ván: result là phe thắng ('red' | 'black') hoặc 'draw'. */
@@ -835,6 +905,8 @@ export class GameServer {
     room.clock?.stop();
     clearTimeout(room.flagTimer);
     room.flagTimer = null;
+    // Bot (nếu có) huỷ timer và trả tài nguyên ngay khi ván kết thúc.
+    this.bots?.onRoomChanged(room, 'over');
     // Lưu ván vào CSDL ở nền; không chờ để việc báo kết quả không bị chậm.
     // Ghi xong (và đã cập nhật Elo) thì báo điểm mới cho hai bên; ván không tính điểm vẫn gửi rated:false để app thôi chờ.
     this.recorder?.record(room.toRecord(), (saved) => {

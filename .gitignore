@@ -8,3 +8,6 @@ data/
 /.env
 /.env.prod
 /.env.dev
+# Binary Pikafish + pikafish.nnue — người dùng tự đặt vào engines/pikafish/, KHÔNG commit
+/engines/*
+!/engines/.gitkeep

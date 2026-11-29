@@ -14,7 +14,11 @@
     "migrate": "node --env-file=.env scripts/migrate.js",
     "test": "node --test",
     "demo": "node scripts/demo.js",
-    "ratings:rebuild": "node --env-file=.env scripts/rebuild-ratings.js"
+    "ratings:rebuild": "node --env-file=.env scripts/rebuild-ratings.js",
+    "bot:check": "node --env-file=.env scripts/pikafish-check.js",
+    "bot:demo": "node --env-file=.env scripts/pikafish-demo.js",
+    "bot:levels": "node --env-file=.env scripts/bot-levels.js",
+    "bot:game": "node --env-file=.env scripts/bot-game-demo.js"
   },
   "license": "MIT",
   "dependencies": {

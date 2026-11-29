@@ -9,6 +9,7 @@ import { PgStore } from './stores/pg.js';
 import { tlsOptionsFromEnv } from './tls.js';
 import { createLogger, logFn } from './logger.js';
 import { RATE_VS_GUEST_DEFAULT } from './elo.js';
+import { createBotManager } from './bot/bot-manager.js';
 
 const env = process.env;
 const logger = createLogger(env);
@@ -82,6 +83,10 @@ if (mailer && !feedbackTo) {
   logger.warn('CẢNH BÁO: có SMTP nhưng thiếu FEEDBACK_TO/SMTP_USER nên thư góp ý sẽ bị TẮT.');
 }
 
+// ---- Bot Pikafish: vào ván khi người chơi Cờ Tướng chờ ghép một mình quá lâu ----
+// Tắt hoặc cấu hình sai (thiếu PIKAFISH_PATH/PIKAFISH_NNUE_PATH...) → null kèm cảnh báo, ghép người-người vẫn như cũ.
+const bots = createBotManager({ env, log: logger });
+
 const app = createApp({
   corsOrigin: env.CORS_ORIGIN ?? '*',
   graceMs: Number(env.RECONNECT_GRACE_MS ?? 60_000),
@@ -106,6 +111,7 @@ const app = createApp({
     type: env.ZALO_VERIFY_TYPE ?? '',
   },
   logger,
+  bots,
 });
 logger.info(`Thư góp ý: ${mailer && feedbackTo ? `bật (gửi tới ${feedbackTo})` : '(chưa bật)'}`);
 
@@ -126,11 +132,36 @@ if (app.httpsServer) {
   });
 }
 
+// Tắt server: app.close() dọn ván, bot và tiến trình Pikafish (R8.2), rồi đóng kho lưu trữ.
+// Lỗi ở một bước không được chặn bước sau; nhận tín hiệu lần hai hoặc quá SHUTDOWN_TIMEOUT_MS thì thoát luôn.
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+let shuttingDown = false;
 const shutdown = async () => {
+  if (shuttingDown) {
+    logger.warn('Nhận tín hiệu tắt lần hai, thoát ngay.');
+    process.exit(1);
+  }
+  shuttingDown = true;
   logger.info('Đang tắt server...');
-  await app.close();
-  await store.close();
-  process.exit(0);
+  const force = setTimeout(() => {
+    logger.error(`Tắt server quá ${SHUTDOWN_TIMEOUT_MS} ms, buộc thoát.`);
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+  force.unref();
+  let code = 0;
+  try {
+    await app.close();
+  } catch (err) {
+    code = 1;
+    logger.error({ err }, 'Lỗi khi đóng server');
+  }
+  try {
+    await store.close();
+  } catch (err) {
+    code = 1;
+    logger.error({ err }, 'Lỗi khi đóng kho lưu trữ');
+  }
+  process.exit(code);
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

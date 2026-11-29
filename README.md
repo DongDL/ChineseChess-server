@@ -17,10 +17,9 @@ npm run demo -- http://localhost:3000 200 100   # 2 bot đánh nhau (URL, số n
 ```
 
 Không đặt `DATABASE_URL` thì server vẫn chạy nhưng **mọi dữ liệu chỉ nằm trong bộ nhớ và mất khi tắt** (có cảnh báo khi khởi động).
-Yêu cầu Node.js >= 18. Toàn bộ biến môi trường và chú thích nằm trong **`.env`** — project dùng một file
-cấu hình duy nhất (không có `.env.example`). File này nằm trong `.gitignore` vì chứa bí mật thật, nên khi dựng
-máy mới hoặc deploy phải copy file này sang rồi **thay mọi bí mật** (`JWT_SECRET`, `DATABASE_URL`, `SMTP_PASS`,
-khoá OAuth). Node nạp file bằng cờ sẵn có `--env-file=.env`, không cần thư viện `dotenv`.
+Yêu cầu Node.js >= 18. Server đọc cấu hình từ **`.env`**. File này nằm trong `.gitignore` vì chứa bí mật thật.
+Khi dựng máy mới, copy `.env.example` (file mẫu có chú thích mọi biến) thành `.env` rồi **điền mọi bí mật**
+(`JWT_SECRET`, `DATABASE_URL`, `SMTP_PASS`, khoá OAuth). Node nạp file bằng cờ sẵn có `--env-file=.env`, không cần thư viện `dotenv`.
 
 ### Kiểm thử
 
@@ -51,7 +50,8 @@ Bộ test dùng một **máy chủ giả** của Google/Facebook/Zalo kiểm tra
 | `src/elo.js` | Công thức Elo, hệ số K, quy tắc ván tính điểm (hàm thuần) |
 | `src/recorder.js` | Ghi ván đã kết thúc vào CSDL ở nền, tự thử lại khi CSDL lỗi |
 | `src/auth-http.js`, `src/api-http.js`, `src/http-util.js` | Các đường dẫn HTTP `/auth/*`, `/me/*`, `/games/*` |
-| `test/` | `engine`, `clock`, `auth`, `store` (hợp đồng), `integration` (OAuth + ghi ván + API), `server` (Socket.IO) |
+| `src/bot/` | Bot Pikafish: `uci-notation` (FEN/UCI), `pikafish-engine` (tiến trình UCI), `pikafish-pool`, `bot-level`, `config`, `bot-player`, `bot-manager`. Xem mục "Chơi với máy (Pikafish)" |
+| `test/` | `engine`, `clock`, `auth`, `store` (hợp đồng), `integration` (OAuth + ghi ván + API), `server` (Socket.IO), bot (`bot-*`, `pikafish-*`, `uci-notation`; dùng Pikafish giả `test/fixtures/fake-pikafish.js`) |
 
 ## Danh tính: hai chế độ cùng tồn tại
 
@@ -341,6 +341,91 @@ Mất kết nối không làm đồng hồ dừng. Client chỉ đếm ngược 
 Thế cờ được nhận diện bằng vị trí quân (loại + phe) **và bên đến lượt**. Khi một thế cờ xuất hiện **lần thứ 3**: đúng một bên chiếu ở **mọi** nước của
 mình trong đoạn lặp thì bên đó **thua** (`perpetual_check`); cả hai cùng chiếu liên tục hoặc không bên nào thì **hoà** (`repetition`).
 Ngoài ra **120 nước liên tiếp (60 mỗi bên) không có quân nào bị ăn** thì hoà (`no_capture`). Luật **đuổi quân liên tục** chưa được áp dụng.
+
+## Chơi với máy (Pikafish)
+
+Server có thể cho bot [Pikafish](https://github.com/official-pikafish/Pikafish) vào ván khi người chơi chờ một mình quá lâu
+(spec `pikafish-bot` ở repo client). Pikafish chạy như tiến trình con, nói chuyện qua UCI trên stdin/stdout.
+
+**Cách bot hoạt động.** Người chơi `queue:join` **Cờ Tướng** và đứng một mình trong hàng đợi cùng mức thời gian, sau một khoảng
+ngẫu nhiên 10–20 giây (`BOT_JOIN_MIN_MS`..`BOT_JOIN_MAX_MS`) chưa có người thật thì server ghép với bot. Cờ Úp không bao giờ có bot.
+Với client, bot là một **khách** bình thường (`guest: true`, tên lấy từ `BOT_NAMES`, Elo hiển thị ≈ Elo người chơi ± 50); không có
+sự kiện hay trường nào báo đó là bot. Độ khó chọn theo **Elo người chơi** qua `BOT_LEVELS`. Bot đi qua đúng đường kiểm luật của
+server, chịu đồng hồ như người thật, không chat và **không bao giờ đầu hàng**. Bot chỉ chấp nhận hoà khi ván đã có ít nhất 80 nước
+(ply) **và** đánh giá gần nhất của engine trong khoảng ±30 (thang `PawnValueNormalized`, 100 ≈ một Tốt); ngoài ra từ chối.
+Có người thật cùng hàng đợi thì ghép người-người như cũ. Đạt `BOT_MAX_GAMES` ván bot đồng thời thì người chơi tiếp tục chờ.
+Cấu hình thiếu/sai thì bot tắt kèm một dòng cảnh báo `Bot TẮT: ...` khi khởi động; server và ghép trận vẫn chạy bình thường.
+
+**Đặt binary** (không có trong git, `engines/` đã gitignore):
+
+1. Tải bản phát hành từ `official-pikafish/Pikafish` (mục Releases), chọn build hợp CPU. Bản `universal` tự chọn tập lệnh.
+2. Chép binary và `pikafish.nnue` vào `engines/pikafish/`, ví dụ:
+   `engines/pikafish/Pikafish-Windows-x86-64-universal.exe` và `engines/pikafish/pikafish.nnue`.
+3. Đặt đường dẫn trong `.env` (tương đối với thư mục server hoặc tuyệt đối):
+   ```
+   PIKAFISH_PATH=engines/pikafish/Pikafish-Windows-x86-64-universal.exe
+   PIKAFISH_NNUE_PATH=engines/pikafish/pikafish.nnue
+   ```
+4. Kiểm tra: `npm run bot:check` in danh sách option UCI, `uciok`, `readyok` và một `bestmove` cho thế xuất phát.
+   Thêm `--probe` (`node --env-file=.env scripts/pikafish-check.js --probe`) để thử `go depth+movetime`, `UCI_Elo`, toạ độ và FEN.
+   Mã thoát khác 0 khi thiếu file (1), không chạy được binary (2), quá hạn (3) hoặc engine trả lời sai (4).
+
+**Production (Linux):** binary Windows không chạy được trên Linux. Phải đặt riêng binary Pikafish bản Linux (cùng `pikafish.nnue`)
+lên máy chủ, `chmod +x`, và trỏ `PIKAFISH_PATH` tới nó. `.env.prod` để trống `PIKAFISH_PATH`/`PIKAFISH_NNUE_PATH`, nên bot
+**tắt** ở production cho tới khi đặt hai đường dẫn này.
+
+**Biến môi trường** (mẫu và chú thích đầy đủ ở `.env.example`):
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `BOT_ENABLED` | `1` | `0` để tắt hoàn toàn bot |
+| `BOT_MAX_GAMES` | `5` | Số ván có bot chạy đồng thời tối đa |
+| `BOT_NAMES` | 30 tên mẫu | Tên bot, phân tách dấu phẩy (≤ 24 ký tự, bỏ trùng không phân biệt hoa/thường). Đặt nhưng rỗng = bot tắt |
+| `BOT_JOIN_MIN_MS` | `10000` | Cận dưới thời gian chờ trước khi bot vào (ms) |
+| `BOT_JOIN_MAX_MS` | `20000` | Cận trên, phải ≥ `BOT_JOIN_MIN_MS` |
+| `BOT_LEVELS` | bảng dưới | JSON một dòng: Elo người chơi → mức engine |
+| `BOT_MAX_CONCURRENT` | `2` | Số tiến trình Pikafish chạy đồng thời tối đa (độc lập với `BOT_MAX_GAMES`) |
+| `PIKAFISH_PATH` | (trống) | Đường dẫn binary; trống hoặc file không tồn tại = bot tắt |
+| `PIKAFISH_NNUE_PATH` | (trống) | Đường dẫn `pikafish.nnue`; trống hoặc file không tồn tại = bot tắt |
+| `PIKAFISH_THREADS` | `1` | Option `Threads` của mỗi tiến trình |
+| `PIKAFISH_HASH_MB` | `16` | Option `Hash` (MB) của mỗi tiến trình |
+
+Số phải là số nguyên dương. Bảng `BOT_LEVELS` mặc định (`uciElo` phải nằm trong 1280..3133, phạm vi `UCI_Elo` của Pikafish):
+
+| Elo người chơi | Mức | `uciElo` | `movetimeMs` | `depth` |
+|---|---|---|---|---|
+| < 1600 | 1 | 1280 | 150 | 4 |
+| 1600–1699 | 2 | 1500 | 200 | 6 |
+| 1700–1919 | 3 | 1750 | 300 | 8 |
+| 1920–1999 | 4 | 1950 | 450 | 10 |
+| 2000–2199 | 5 | 2100 | 650 | 12 |
+| 2200–2399 | 6 | 2300 | 850 | 14 |
+| 2400–2599 | 7 | 2500 | 1100 | 16 |
+| ≥ 2600 | 8 | 2700 | 1500 | 18 |
+
+**Elo khi đấu bot.** Ván với bot được lưu và xem lại như ván với khách; bot không có tài khoản và không lên bảng xếp hạng.
+Luật Elo không đổi: tài khoản đấu bot chỉ được tính điểm khi `RATE_VS_GUEST=1`, khách đấu bot thì server không lưu điểm
+(client tự tính từ `game:over.ratings`).
+- ⚠ Bật `RATE_VS_GUEST=1` (đang bật trong `.env.prod`) nghĩa là tài khoản có thể **cày Elo bằng cách đấu bot**, vì điểm bot do
+  server đặt gần điểm người chơi. Bật hay tắt là quyết định của chủ hệ thống; tính năng bot không đổi cờ này.
+- `npm run ratings:rebuild` chỉ dựng lại ván giữa hai tài khoản, nên điểm từ ván tài khoản đấu bot bị bỏ khi chạy lại
+  (giống mọi ván tài khoản đấu khách).
+
+**Lệnh hỗ trợ** (đọc `.env`; các script nằm trong `scripts/`):
+
+| Lệnh | Việc |
+|---|---|
+| `npm run bot:check` | Kiểm binary: option UCI, `uciok`, `readyok`, một `bestmove`. Thêm `--probe` khi chạy trực tiếp bằng `node` (xem trên) |
+| `npm run bot:levels` | In bảng Elo → mức từ `BOT_LEVELS` hiện tại (hoặc bảng mặc định) |
+| `npm run bot:demo` | Hỏi nước ở thế xuất phát với mức 1 và mức 8, in nước + thời gian. `node --env-file=.env scripts/pikafish-demo.js --scores` so sánh thang điểm `ScoreType` |
+| `npm run bot:game -- [elo] [maxPlies] [speed]` | Chơi một ván bot trọn vẹn với "người giả" đi ngẫu nhiên, in lịch sử đến `game:over` (mặc định `1500 160 0.05`). Không có binary thì dùng Pikafish giả |
+| `node --env-file=.env scripts/uci-notation-demo.js [số_nước] [seed]` | Tự đấu ngẫu nhiên, đối chiếu FEN/UCI với Pikafish thật và kiểm mọi `bestmove` hợp lệ theo engine server |
+
+**Giấy phép:**
+- Engine Pikafish: **GPL-3.0** (`Copying.txt` trong kho chính thức). Server chỉ gọi binary như tiến trình riêng, không liên kết mã.
+  Nếu phân phối lại binary thì phải kèm giấy phép và mã nguồn tương ứng theo GPL-3.0.
+- File trọng số `pikafish.nnue` có giấy phép riêng (`NNUE-License.txt` đi kèm bản phát hành): chỉ dùng hợp pháp, **không dùng
+  thương mại khi chưa được phép**. Chủ hệ thống phải tự xem xét điều khoản này trước khi chạy bot trên dịch vụ có thu phí.
 
 ## Quy tắc vận hành
 

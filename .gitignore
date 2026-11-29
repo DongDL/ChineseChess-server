@@ -11,3 +11,5 @@ data/
 # Binary Pikafish + pikafish.nnue — người dùng tự đặt vào engines/pikafish/, KHÔNG commit
 /engines/*
 !/engines/.gitkeep
+!/engines/pikafish-linux/
+!/engines/pikafish-linux/**

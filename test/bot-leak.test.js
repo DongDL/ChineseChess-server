@@ -19,6 +19,8 @@ const BIG = { max: 100_000, windowMs: 60 * 60_000 };
 const BAD_KEY = /^(bot|isbot|bots|botid|botlevel|botside|level|ucielo|movetimems|depth|skill|engine|pikafish|scorecp|mate)$/i;
 const BOT_ID_RE = /bot-[0-9a-f]{12}/;
 const ENGINE_RE = /pikafish|uci_?elo|movetime/i;
+// Bộ khoá công khai của MỌI ghế (người, khách, bot), khớp `PlayerInfo.fromJson` của client.
+const PUBLIC_SEAT_KEYS = ['avatarIndex', 'avatarUrl', 'connected', 'guest', 'name', 'rating'];
 
 /** Quét đệ quy một payload; trả danh sách vi phạm (đường dẫn + lý do). */
 function leaks(value, botId, path = '$') {
@@ -86,7 +88,9 @@ test('ván bot: không payload socket/HTTP nào lộ bot; ghế bot giống gh�
     record(s, seen, 'human');
 
     // --- Ghép trận: chờ một mình tới botAt → match:found + game:start (waiting).
-    assert.deepEqual(await emit(s, 'queue:join', {}), { ok: true, matched: false });
+    const queued = await emit(s, 'queue:join', {});
+    assert.equal(queued.matched, false);
+    assert.equal(queued.state.status, 'waiting', 'chưa có ai: tự mở phòng ghép nhanh và chờ trong đó');
     const entry = gs.queue.find((e) => e.playerId === humanId);
     assert.ok(entry?.botAt, 'có hạn bot');
     timers.t = entry.botAt;
@@ -188,8 +192,11 @@ test('ván bot: không payload socket/HTTP nào lộ bot; ghế bot giống gh�
     const st = room.toState(null);
     const botPub = st.players[botSide];
     const humanPub = st.players[humanSide()];
-    assert.deepEqual(Object.keys(botPub).sort(), ['connected', 'guest', 'name']);
+    assert.deepEqual(Object.keys(botPub).sort(), PUBLIC_SEAT_KEYS);
     assert.deepEqual(Object.keys(botPub).sort(), Object.keys(humanPub).sort());
+    // Bot đóng vai khách: có avatar mặc định hợp lệ như khách thật, không có ảnh tài khoản.
+    assert.ok(Number.isInteger(botPub.avatarIndex) && botPub.avatarIndex >= 0 && botPub.avatarIndex <= 11);
+    assert.equal(botPub.avatarUrl, null);
     assert.equal(botPub.guest, true);
     assert.equal(botPub.connected, true);
     assert.ok(botConfig().names.includes(botPub.name));

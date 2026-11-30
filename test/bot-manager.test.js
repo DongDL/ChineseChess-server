@@ -200,7 +200,10 @@ test('không rò rỉ bot: toState/toRecord và mọi payload gửi cho người
 
   for (const viewer of ['red', 'black', null]) {
     const st = g.room.toState(viewer);
-    assert.deepEqual(Object.keys(st.players[g.botSide]).sort(), ['connected', 'guest', 'name']);
+    assert.deepEqual(
+      Object.keys(st.players[g.botSide]).sort(),
+      ['avatarIndex', 'avatarUrl', 'connected', 'guest', 'name', 'rating'],
+    );
     assert.doesNotMatch(JSON.stringify(st), BOT_LEAK_RE);
   }
   const rec = g.room.toRecord();

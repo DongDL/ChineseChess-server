@@ -1,6 +1,11 @@
-# PostgreSQL để chạy thử nhanh:  docker compose up -d
-# Sau đó đặt DATABASE_URL=postgres://xiangqi:xiangqi@localhost:5432/xiangqi rồi npm start
-# (server tự tạo bảng khi khởi động; hoặc chạy thủ công: npm run migrate)
+# Môi trường dev bằng Docker:  docker compose up --build
+#   - db  : PostgreSQL 16 (cổng 5432 ra máy host, như trước đây)
+#   - app : server Node chạy trong container, mã nguồn mount từ máy, tự khởi động lại khi sửa file
+#
+# Chỉ chạy DB (rồi chạy server trực tiếp bằng `npm start` như cũ):  docker compose up -d db
+#   khi đó đặt DATABASE_URL=postgres://xiangqi:xiangqi@localhost:5432/xiangqi trong .env
+#
+# File này chỉ phục vụ DEV cục bộ. Render.com KHÔNG đọc docker-compose.yml.
 services:
   db:
     image: postgres:16
@@ -13,6 +18,37 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U xiangqi -d xiangqi"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build:
+      context: .
+      target: dev
+    depends_on:
+      db:
+        condition: service_healthy
+    # Nạp .env của bạn (JWT, SMTP, OAuth...), các giá trị trong `environment` bên dưới ghi đè lên.
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      PORT: "3000"
+      # Luôn dùng DB trong compose, bất kể DATABASE_URL trong .env (vd. Neon).
+      DATABASE_URL: postgres://xiangqi:xiangqi@db:5432/xiangqi
+      # Binary Pikafish bản Linux (đường dẫn trong .env là của Windows).
+      PIKAFISH_PATH: engines/pikafish-linux/Pikafish-Linux-x86-64-universal
+      PIKAFISH_NNUE_PATH: engines/pikafish-linux/pikafish.nnue
+    ports:
+      - "3000:3000"
+    volumes:
+      - .:/app
+      # Giữ node_modules của container, không bị đè bởi node_modules (Windows) trên máy.
+      - node_modules:/app/node_modules
 
 volumes:
   pgdata:
+  node_modules:

@@ -18,7 +18,51 @@ export function generateRoomId(exists) {
   return id;
 }
 
-const publicSeat = (seat) => seat ? { name: seat.name, connected: seat.connected, guest: seat.guest } : null;
+/**
+ * Thông tin công khai của một ghế. Mọi ghế (tài khoản, khách, bot) luôn có ĐỦ cùng một bộ khoá để
+ * không phân biệt được bot qua hình dạng payload.
+ *
+ * - `rating`: Elo của biến thể phòng (điểm ghép trận, hoặc điểm hiển thị nạp lúc kết nối), null nếu không có.
+ *   Chỉ để client chọn khung avatar; khách thì client vẫn hiện khung thấp nhất.
+ * - `avatarUrl`: ảnh hồ sơ của TÀI KHOẢN lấy từ CSDL (không bao giờ từ client), chỉ `https://`.
+ * - `avatarIndex`: chỉ số avatar mặc định 0..11 khách tự chọn tại máy (server không lưu CSDL).
+ */
+const publicSeat = (seat) => seat ? {
+  name: seat.name,
+  connected: seat.connected,
+  guest: seat.guest,
+  rating: seat.rating ?? seat.displayRating ?? null,
+  avatarUrl: seat.avatarUrl ?? null,
+  avatarIndex: seat.avatarIndex ?? null,
+} : null;
+
+/** Số avatar mặc định có trong app client (assets/images/defaultAvatar/avatar_chess_01..12.png). */
+export const AVATAR_COUNT = 12;
+
+/**
+ * Chỉ số avatar mặc định khách gửi qua `auth.avatarIndex`. Chỉ nhận số nguyên 0..11, sai thì null
+ * (client tự chọn avatar theo hash). Chỉ giữ trong bộ nhớ phòng, KHÔNG ghi CSDL.
+ */
+export function cleanAvatarIndex(value) {
+  return Number.isInteger(value) && value >= 0 && value < AVATAR_COUNT ? value : null;
+}
+
+/** Ảnh hồ sơ tài khoản: chỉ `https://` và tối đa 500 ký tự (cùng quy tắc với `cleanAvatar` của oauth.js). */
+export function cleanAvatarUrl(u) {
+  return typeof u === 'string' && u.startsWith('https://') && u.length <= 500 ? u : null;
+}
+
+/**
+ * Phần hiển thị của ghế (khung avatar + ảnh) lấy từ dữ liệu kết nối `socket.data` cho biến thể [variant].
+ * Tài khoản: Elo hiển thị + ảnh hồ sơ từ CSDL. Khách: chỉ số avatar mặc định đã làm sạch.
+ */
+export function seatProfile(data, variant) {
+  return {
+    displayRating: data.guest ? null : (data.displayRatings?.[variant] ?? null),
+    avatarUrl: data.guest ? null : (data.avatarUrl ?? null),
+    avatarIndex: data.guest ? (data.avatarIndex ?? null) : null,
+  };
+}
 
 /** Băm seed bí mật để lưu dấu vết audit nội bộ cùng bản ghi ván. */
 export const seedCommitment = (seed) => createHash('sha256').update(String(seed), 'utf8').digest('hex');
@@ -54,8 +98,15 @@ export class Room {
   sideOf(playerId) { return SIDES.find((s) => this.seats[s]?.playerId === playerId) ?? null; }
   get isFull() { return this.seats.red !== null && this.seats.black !== null; }
   freeSides() { return SIDES.filter((s) => this.seats[s] === null); }
-  seat(side, playerId, name, guest = true, userId = null, rating = null) {
-    this.seats[side] = { playerId, name, guest, userId, rating, connected: true };
+  /**
+   * Xếp người vào ghế. [rating] là điểm dùng để tính Elo/ghi ván (giữ nguyên ý nghĩa cũ).
+   * [profile] chỉ phục vụ hiển thị: `displayRating` (Elo hiển thị khi [rating] null), `avatarUrl`, `avatarIndex`.
+   */
+  seat(side, playerId, name, guest = true, userId = null, rating = null,
+    { displayRating = null, avatarUrl = null, avatarIndex = null } = {}) {
+    this.seats[side] = {
+      playerId, name, guest, userId, rating, displayRating, avatarUrl, avatarIndex, connected: true,
+    };
   }
   opponentOf(side) { return opposite(side); }
 
@@ -137,6 +188,17 @@ export class Room {
       result: g.isOver ? g.result : null,
       endReason: g.isOver ? g.endReason : null,
       drawOfferFrom: this.drawOfferFrom,
+    };
+  }
+
+  /** Metadata công khai, gọn nhẹ cho danh sách các ván đang có thể xem. */
+  toSpectatableRoom() {
+    return {
+      roomId: this.id,
+      variant: this.variant,
+      players: { red: publicSeat(this.seats.red), black: publicSeat(this.seats.black) },
+      spectators: this.spectators.size,
+      startedAt: this.startedAt,
     };
   }
 

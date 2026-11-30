@@ -38,7 +38,9 @@ test('joinQueue gắn botAt trong [now+joinMin, now+joinMax] chỉ cho Cờ Tư�
   const hx = makeHarness({ rng: () => 0.5 });
   const t0 = hx.timers.now();
   const a = await join(hx, 'player-xiangqi-01');
-  assert.deepEqual(a.res, { ok: true, matched: false });
+  assert.equal(a.res.ok, true);
+  assert.equal(a.res.matched, false);
+  assert.equal(a.entry.roomId, a.res.roomId, 'mục chờ gắn với phòng ghép nhanh của người đó');
   assert.ok(a.entry.botAt >= t0 + 10_000 && a.entry.botAt <= t0 + 20_000, String(a.entry.botAt - t0));
   const j = await join(hx, 'player-jieqi-0001', { variant: 'jieqi' });
   assert.equal(j.entry.botAt, undefined);
@@ -105,11 +107,13 @@ test('rời hàng đợi hoặc ngắt kết nối trước botAt → không có
   const hx = makeHarness();
   const a = await join(hx, 'player-leave-001');
   const b = await join(hx, 'player-leave-002', { timeControl: TC_5 });
-  hx.server.removeFromQueue(a.playerId); // queue:leave
+  hx.server.leaveQueue(a.playerId); // queue:leave: rời luôn phòng ghép nhanh đang chờ
   hx.server.sockets.delete(b.playerId); // ngắt kết nối (purgeQueue bỏ người không còn socket)
   tickAt(hx, Math.max(a.entry.botAt, b.entry.botAt) + 1);
   assert.equal(hx.manager.activeGames, 0);
-  assert.equal(hx.server.rooms.size, 0);
+  assert.equal(hx.server.rooms.has(a.res.roomId), false, 'phòng của người rời hàng đợi bị xoá');
+  // Phòng của người mất mạng còn giữ chỗ trong thời gian chờ nối lại (onDisconnect hẹn detach), nhưng không có bot.
+  assert.equal(hx.server.rooms.get(b.res.roomId)?.isFull, false);
   assert.equal(hx.server.queue.length, 0);
   assert.equal(hx.timers.pending, 0);
   assert.equal(hx.engines.length, 0, 'không sinh engine khi không có ván bot');
@@ -135,6 +139,45 @@ test('đạt BOT_MAX_GAMES → người tiếp theo vẫn chờ; một ván xong
   assert.equal(events(b.socket, 'match:found').length, 1);
 });
 
+test('ghép nhanh: hai người cùng đang chờ trong phòng riêng → gộp vào phòng của người chờ lâu hơn, không có bot', async () => {
+  const hx = makeHarness();
+  const a = await join(hx, 'player-merge-001', { rating: 1200 });
+  hx.timers.t += 1_000;
+  const b = await join(hx, 'player-merge-002', { rating: 1600 }); // chênh 400: chưa ghép ngay
+  assert.equal(b.res.matched, false);
+  assert.notEqual(a.res.roomId, b.res.roomId);
+  tickAt(hx, a.entry.joinedAt + 31_000); // cửa sổ 100 + 10 * 30 = 400
+  assert.equal(hx.manager.activeGames, 0);
+  assert.equal(hx.server.queue.length, 0);
+  const room = hx.server.rooms.get(a.res.roomId);
+  assert.ok(room.sideOf(a.playerId) && room.sideOf(b.playerId), 'cả hai ngồi phòng của A');
+  assert.equal(hx.server.rooms.has(b.res.roomId), false, 'phòng chờ của B bị bỏ');
+  assert.equal(hx.server.roomOf(b.playerId), room);
+  assert.deepEqual([...b.socket.rooms], [room.id]);
+  for (const p of [a, b]) {
+    const [found] = events(p.socket, 'match:found');
+    assert.equal(found.payload.roomId, room.id);
+  }
+});
+
+test('ghép nhanh: đối thủ rời trước khi bắt đầu → người còn lại tiếp tục tìm trong phòng cũ, tới hạn có bot', async () => {
+  const hx = makeHarness();
+  const a = await join(hx, 'player-stay-0001');
+  const b = await join(hx, 'player-left-0001');
+  assert.equal(b.res.matched, true);
+  assert.equal(b.res.roomId, a.res.roomId);
+  hx.server.leaveRoom(b.socket, () => {});
+  const entry = hx.server.queue.find((e) => e.playerId === a.playerId);
+  assert.ok(entry, 'A được xếp hàng lại');
+  assert.equal(entry.roomId, a.res.roomId);
+  tickAt(hx, entry.botAt);
+  assert.equal(hx.manager.activeGames, 1);
+  const room = hx.server.roomOf(a.playerId);
+  assert.equal(room.id, a.res.roomId, 'bot vào đúng phòng A đang chờ');
+  assert.equal(room.isFull, true);
+  assert.equal(botOpponent(hx, room, a.playerId).bot, true);
+});
+
 test('Cờ Úp không bao giờ có bot', async () => {
   const hx = makeHarness();
   const j = await join(hx, 'player-jieqi-0002', { variant: 'jieqi' });
@@ -151,7 +194,8 @@ test('bot tắt (bots=null hoặc pool tạm ngừng) → hàng đợi như cũ'
   assert.equal(a.entry.botAt, undefined);
   tickAt(hx, hx.timers.now() + 120_000);
   assert.equal(hx.server.queue.length, 1);
-  assert.equal(hx.server.rooms.size, 0);
+  assert.equal(hx.server.rooms.size, 1, 'chỉ có phòng ghép nhanh của người đang chờ');
+  assert.equal(hx.server.rooms.get(a.res.roomId).isFull, false);
   const b = await join(hx, 'player-nobot-002');
   assert.equal(b.res.matched, true, 'người-người vẫn ghép như cũ');
 
@@ -222,7 +266,7 @@ test('tắt server (app.close) dọn mọi bot và đóng engine', async () => {
     const base = `http://127.0.0.1:${app.httpServer.address().port}`;
     const s = await connectWith(base, { playerId: 'khach-bot-test-0001', name: 'Khách Thử' }, clients);
 
-    assert.deepEqual(await emit(s, 'queue:join', {}), { ok: true, matched: false });
+    assert.equal((await emit(s, 'queue:join', {})).matched, false);
     const entry = gs.queue.find((e) => e.playerId === 'khach-bot-test-0001');
     timers.t = entry.botAt;
     gs.matchTick();
@@ -265,7 +309,7 @@ test('tắt server (app.close) dọn mọi bot và đóng engine', async () => {
 
     // Một ván bot nữa đang chờ lúc tắt server: close() phải dọn nó.
     assert.equal((await emit(s, 'room:leave', {})).ok, true);
-    assert.deepEqual(await emit(s, 'queue:join', {}), { ok: true, matched: false });
+    assert.equal((await emit(s, 'queue:join', {})).matched, false);
     timers.t = gs.queue[0].botAt;
     gs.matchTick();
     await waitFor(s, 'match:found');

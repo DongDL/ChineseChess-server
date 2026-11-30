@@ -57,14 +57,25 @@ export class PikafishPool extends EventEmitter {
   }
 
   get size() { return this.#size; }
-  /** Pool đang tạm ngừng vì engine hỏng liên tục; BotManager không nên nhận ván mới. */
-  get suspended() { return this.#suspended; }
+  /**
+   * Pool đang tạm ngừng vì engine hỏng liên tục; BotManager không nên nhận ván mới.
+   * Hết cửa sổ sự cố thì tự gỡ (cho phép thử lại). Nếu chỉ chờ một lần khởi động thành công mới gỡ thì sẽ kẹt
+   * vĩnh viễn: BotManager thấy `suspended` nên không nhận ván → không ai gọi acquire → không bao giờ khởi động lại.
+   */
+  get suspended() {
+    if (this.#suspended && !this.#disposed && !this.#blocked()) {
+      this.#suspended = false;
+      this.#log.info?.('Pikafish hết thời gian tạm ngừng, bot nhận ván trở lại');
+      this.emit('resumed');
+    }
+    return this.#suspended;
+  }
   get disposed() { return this.#disposed; }
   /** Số liệu để log/test. */
   get stats() {
     return {
       engines: this.#engines.size, idle: this.#idle.length, busy: this.#busy.size,
-      waiting: this.#waiters.length, created: this.#created, suspended: this.#suspended,
+      waiting: this.#waiters.length, created: this.#created, suspended: this.suspended,
     };
   }
 

@@ -1,7 +1,9 @@
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { DEFAULT_RATING } from './elo.js';
 import { SIDE, VARIANT, opposite } from './engine.js';
-import { Room, SIDES, generateRoomId, normalizeVariant } from './room.js';
+import {
+  Room, SIDES, cleanAvatarIndex, cleanAvatarUrl, generateRoomId, normalizeVariant, seatProfile,
+} from './room.js';
 import { DEFAULT_CLOCK_LIMITS, normalizeTimeControl, timeControlKey } from './clock.js';
 
 const ok = (extra = {}) => ({ ok: true, ...extra });
@@ -127,6 +129,11 @@ export class GameServer {
           if (!user) return next(new Error('invalid_token'));
           Object.assign(socket.data, {
             playerId: `u:${user.id}`, name: user.displayName, guest: false, userId: user.id,
+            // Ảnh hồ sơ lấy từ CSDL (không tin client), để đối thủ thấy avatar của tài khoản.
+            avatarUrl: cleanAvatarUrl(user.avatarUrl),
+            // Elo hiển thị cho khung avatar khi vào phòng bằng mã (không qua ghép trận). Nạp lúc kết nối;
+            // ghép trận sẽ cập nhật lại bằng điểm mới nhất.
+            displayRatings: await this.loadDisplayRatings(user.id),
           });
           return next();
         }
@@ -140,6 +147,8 @@ export class GameServer {
           guest: true,
           // Điểm khách do client gửi (được lưu tại máy). Chỉ dùng để ghép trận và báo lại điểm đối thủ.
           guestRating: cleanGuestRating(auth.rating),
+          // Avatar mặc định khách chọn tại máy (0..11), chỉ để đối thủ thấy đúng ảnh.
+          avatarIndex: cleanAvatarIndex(auth.avatarIndex),
         });
         return next();
       } catch (err) {
@@ -152,6 +161,20 @@ export class GameServer {
     this.sweeper.unref?.();
     this.matcher = setInterval(() => this.matchTick(), this.matchTickMs);
     this.matcher.unref?.();
+  }
+
+  /** Elo hiện tại của tài khoản theo từng biến thể, chỉ dùng để hiển thị khung avatar. Lỗi thì bỏ qua. */
+  async loadDisplayRatings(userId) {
+    const out = {};
+    if (!this.ratingOf) return out;
+    for (const variant of [VARIANT.XIANGQI, VARIANT.JIEQI]) {
+      try {
+        out[variant] = (await this.ratingOf(userId, variant)) ?? null;
+      } catch (err) {
+        this.log.error({ err, userId, variant }, 'Không đọc được Elo hiển thị');
+      }
+    }
+    return out;
   }
 
   dispose() {
@@ -258,10 +281,11 @@ export class GameServer {
     on('room:leave', (p, reply) => this.leaveRoom(socket, reply));
     on('room:spectate', (p, reply) => this.spectate(socket, p, reply, VARIANT.XIANGQI));
     on('jieqi:spectate', (p, reply) => this.spectate(socket, p, reply, VARIANT.JIEQI));
+    on('rooms:list', (p, reply) => this.listSpectatableRooms(p, reply));
     on('chat:send', (p, reply) => this.handleChat(socket, p, reply));
     on('queue:join', (p, reply) => this.joinQueue(socket, p, reply, VARIANT.XIANGQI));
     on('jieqi:queue_join', (p, reply) => this.joinQueue(socket, p, reply, VARIANT.JIEQI));
-    const leaveQueue = (p, reply) => { this.removeFromQueue(playerId); reply(ok()); };
+    const leaveQueue = (p, reply) => { this.leaveQueue(playerId); reply(ok()); };
     on('queue:leave', leaveQueue);
     on('jieqi:queue_leave', leaveQueue);
     on('game:move', (p, reply) => this.handleMove(socket, p, reply, VARIANT.XIANGQI));
@@ -329,6 +353,8 @@ export class GameServer {
     socket.emit(room.variant === VARIANT.JIEQI ? 'jieqi:state' : 'session:resume', state);
     if (room.chat.length > 0) socket.emit('chat:history', { roomId: room.id, messages: room.chat });
     socket.to(room.id).emit('opponent:status', { connected: true });
+    // Mất mạng lúc đang chờ trong phòng ghép nhanh (bị gỡ khỏi hàng đợi): nối lại thì tiếp tục tìm đối thủ.
+    this.requeueQuickRoom(room);
   }
 
   // ------------------------------------------------------------ phòng chơi
@@ -356,7 +382,7 @@ export class GameServer {
       // Seed do crypto của server sinh; client không bao giờ được quyền cung cấp.
       seed: variant === VARIANT.JIEQI ? randomBytes(16).toString('hex') : null,
     });
-    room.seat(side, playerId, name, guest, userId, seatRating(socket.data));
+    room.seat(side, playerId, name, guest, userId, seatRating(socket.data), seatProfile(socket.data, variant));
     this.rooms.set(room.id, room);
     this.playerRoom.set(playerId, room.id);
     socket.join(room.id);
@@ -383,7 +409,7 @@ export class GameServer {
     this.stopSpectating(playerId);
 
     const [side] = room.freeSides();
-    room.seat(side, playerId, name, guest, userId, seatRating(socket.data));
+    room.seat(side, playerId, name, guest, userId, seatRating(socket.data), seatProfile(socket.data, room.variant));
     this.playerRoom.set(playerId, room.id);
     socket.join(room.id);
     // Đủ hai người nhưng chưa bắt đầu: chờ cả hai bấm Sẵn sàng (xem handleReady).
@@ -466,6 +492,8 @@ export class GameServer {
       if (!guest && userId && this.ratingOf) {
         try {
           rating = (await this.ratingOf(userId, variant)) ?? DEFAULT_RATING;
+          // Làm tươi Elo hiển thị (khung avatar) cho các lần vào phòng bằng mã sau này.
+          (socket.data.displayRatings ??= {})[variant] = rating;
         } catch (err) {
           this.log.error({ err, userId, variant }, 'Không đọc được Elo, dùng điểm mặc định');
         }
@@ -476,15 +504,19 @@ export class GameServer {
       this.removeFromQueue(playerId);
       this.stopSpectating(playerId);
 
-      const entry = { playerId, key, variant, timeControl, rating, joinedAt: this.now() };
-      // Cờ Tướng + bot đang bật: hẹn giờ cho bot vào nếu tới hạn mà vẫn chờ một mình (xem matchTick).
-      if (variant === VARIANT.XIANGQI && this.bots?.enabled) entry.botAt = this.bots.pickDeadline(this.now());
+      const entry = this.queueEntry(playerId, { key, variant, timeControl, rating });
       this.queue.push(entry);
-      const room = this.matchEntry(entry);
       const responseVariant = variant === VARIANT.JIEQI ? { variant } : {};
-      if (!room) return reply(ok({ matched: false, ...responseVariant }));
-      reply(ok({ matched: true, roomId: room.id, side: room.sideOf(playerId), ...responseVariant }));
-      return this.announce(room);
+      // Có người đang chờ trong phòng ghép nhanh phù hợp: vào thẳng phòng của họ.
+      const room = this.matchEntry(entry);
+      if (room) {
+        reply(ok({ matched: true, roomId: room.id, side: room.sideOf(playerId), ...responseVariant }));
+        return this.announce(room);
+      }
+      // Chưa có ai: tự mở phòng ghép nhanh và chờ trong đó (người sau tìm thấy phòng này, hoặc bot vào khi tới hạn).
+      const own = this.openQuickRoom(socket, entry);
+      const side = own.sideOf(playerId);
+      return reply(ok({ matched: false, roomId: own.id, side, state: own.toState(side), ...responseVariant }));
     } catch (err) {
       this.log.error({ err, 'event.action': 'queue:join', playerId }, 'Lỗi khi tham gia hàng đợi ghép trận');
       return reply(fail('internal_error'));
@@ -514,16 +546,85 @@ export class GameServer {
     return Math.abs(a.rating - b.rating);
   }
 
-  /** Bỏ khỏi hàng đợi người đã ngắt kết nối hoặc đã vào ván khác. */
+  /**
+   * Mục chờ ghép trận. Cờ Tướng + có bot: hẹn giờ cho bot vào nếu tới hạn mà vẫn chờ một mình (xem matchTick).
+   * Luôn gắn hạn kể cả khi pool đang tạm ngừng: botTick kiểm canStart() lúc tới hạn, nên pool hồi phục
+   * trong lúc người này chờ thì bot vẫn vào được.
+   */
+  queueEntry(playerId, { key, variant, timeControl, rating, roomId = undefined }) {
+    const entry = { playerId, key, variant, timeControl, rating, joinedAt: this.now() };
+    if (roomId) entry.roomId = roomId;
+    if (variant === VARIANT.XIANGQI && this.bots) entry.botAt = this.bots.pickDeadline(this.now());
+    return entry;
+  }
+
+  /** Phòng ghép nhanh của [entry] nếu người đó vẫn đang ngồi MỘT MÌNH trong đó chờ đối thủ. */
+  ownQuickRoom(entry) {
+    if (!entry.roomId) return null;
+    const room = this.rooms.get(entry.roomId);
+    if (!room?.quick || room.status !== 'waiting' || room.isFull) return null;
+    return this.roomOf(entry.playerId) === room ? room : null;
+  }
+
+  /**
+   * Mở phòng ghép nhanh cho [entry] và ngồi vào đó. Phòng giống phòng tạo bằng mã (chọn màu ngẫu nhiên khi bắt đầu),
+   * thêm cờ nội bộ `quick` để người ghép sau tìm thấy và để người còn lại được xếp hàng lại khi đối thủ rời đi.
+   */
+  openQuickRoom(socket, entry) {
+    const d = socket.data;
+    const room = new Room(generateRoomId((id) => this.rooms.has(id)), entry.timeControl, {
+      variant: entry.variant,
+      randomSide: true,
+      seed: entry.variant === VARIANT.JIEQI ? randomBytes(16).toString('hex') : null,
+    });
+    // Cờ nội bộ: toState/publicSeat chỉ chép trường cố định nên không ra payload.
+    room.quick = { key: entry.key, timeControl: entry.timeControl };
+    room.seat(SIDES[randomInt(2)], d.playerId, d.name, d.guest, d.userId, entry.rating, seatProfile(d, entry.variant));
+    this.rooms.set(room.id, room);
+    this.playerRoom.set(d.playerId, room.id);
+    socket.join(room.id);
+    entry.roomId = room.id;
+    return room;
+  }
+
+  /**
+   * Người đang ngồi một mình trong phòng ghép nhanh còn kết nối: đưa lại vào hàng đợi (hạn bot mới).
+   * Gọi khi đối thủ rời phòng trước khi ván bắt đầu, hoặc khi người đó nối lại sau khi mất mạng.
+   */
+  requeueQuickRoom(room) {
+    if (!room?.quick || room.status !== 'waiting' || room.isFull) return;
+    const seat = SIDES.map((s) => room.seats[s]).find(Boolean);
+    if (!seat || seat.bot || !this.sockets.has(seat.playerId)) return;
+    if (this.playerRoom.get(seat.playerId) !== room.id) return;
+    if (this.queue.some((e) => e.playerId === seat.playerId)) return;
+    this.queue.push(this.queueEntry(seat.playerId, {
+      key: room.quick.key, variant: room.variant, timeControl: room.quick.timeControl, rating: seat.rating,
+      roomId: room.id,
+    }));
+  }
+
+  /** Rời hàng đợi (`queue:leave`). Đang ngồi một mình trong phòng ghép nhanh thì rời luôn phòng đó. */
+  leaveQueue(playerId) {
+    const entry = this.queue.find((e) => e.playerId === playerId);
+    this.removeFromQueue(playerId);
+    const room = this.roomOf(playerId);
+    if (room?.quick && room.status === 'waiting' && (!entry || entry.roomId === room.id)) this.detach(playerId);
+  }
+
+  /** Bỏ khỏi hàng đợi người đã ngắt kết nối hoặc đã vào ván khác (ngồi chờ trong phòng ghép nhanh của mình thì giữ). */
   purgeQueue() {
     this.queue = this.queue.filter((e) => {
       if (!this.sockets.has(e.playerId)) return false;
       this.leaveIfOver(e.playerId);
+      if (this.ownQuickRoom(e)) return true;
       return !this.roomOf(e.playerId);
     });
   }
 
-  /** Tìm đối thủ phù hợp nhất cho [entry]; nếu có thì xếp cả hai vào phòng mới (chưa phát sự kiện) và trả về phòng. */
+  /**
+   * Tìm đối thủ phù hợp nhất cho [entry]. Có thì xếp hai người vào chung MỘT phòng (chưa phát sự kiện) và trả về phòng:
+   * người đã có phòng ghép nhanh làm chủ phòng (cả hai có thì người chờ lâu hơn), người kia chuyển sang phòng đó.
+   */
   matchEntry(entry) {
     this.purgeQueue();
     const now = this.now();
@@ -537,6 +638,17 @@ export class GameServer {
     if (!best) return null;
     this.queue = this.queue.filter((e) => e !== entry && e !== best.other);
 
+    const hostRooms = [entry, best.other]
+      .map((e) => ({ e, room: this.ownQuickRoom(e) }))
+      .filter((x) => x.room)
+      .sort((x, y) => x.e.joinedAt - y.e.joinedAt);
+    if (hostRooms.length > 0) {
+      const { e: host, room } = hostRooms[0];
+      const guest = host === entry ? best.other : entry;
+      this.moveIntoQuickRoom(guest, room);
+      return room;
+    }
+
     const room = new Room(generateRoomId((id) => this.rooms.has(id)), entry.timeControl, {
       variant: entry.variant,
       randomSide: true,
@@ -545,14 +657,40 @@ export class GameServer {
     const socks = [this.sockets.get(entry.playerId), this.sockets.get(best.other.playerId)];
     const byId = new Map([[entry.playerId, entry.rating], [best.other.playerId, best.other.rating]]);
     const [first, second] = randomInt(2) === 0 ? socks : [socks[1], socks[0]];
-    room.seat(SIDE.RED, first.data.playerId, first.data.name, first.data.guest, first.data.userId, byId.get(first.data.playerId));
-    room.seat(SIDE.BLACK, second.data.playerId, second.data.name, second.data.guest, second.data.userId, byId.get(second.data.playerId));
+    for (const [side, s] of [[SIDE.RED, first], [SIDE.BLACK, second]]) {
+      const d = s.data;
+      room.seat(side, d.playerId, d.name, d.guest, d.userId, byId.get(d.playerId), seatProfile(d, entry.variant));
+    }
     this.rooms.set(room.id, room);
     for (const s of [first, second]) {
       this.playerRoom.set(s.data.playerId, room.id);
       s.join(room.id);
     }
     return room;
+  }
+
+  /**
+   * Chuyển người của [entry] vào ghế trống của phòng ghép nhanh [room]. Người đó đang chờ trong phòng ghép nhanh riêng
+   * (ghép ở matchTick) thì phòng cũ bị bỏ; client nhận `match:found` + trạng thái mang mã phòng mới.
+   */
+  moveIntoQuickRoom(entry, room) {
+    const socket = this.sockets.get(entry.playerId);
+    const d = socket.data;
+    const old = this.ownQuickRoom(entry);
+    if (old && old !== room) {
+      const oldSide = old.sideOf(d.playerId);
+      clearTimeout(old.timers[oldSide]);
+      old.timers[oldSide] = null;
+      old.seats[oldSide] = null;
+      this.playerRoom.delete(d.playerId);
+      socket.leave(old.id);
+      this.dropRoom(old);
+    }
+    const [side] = room.freeSides();
+    room.seat(side, d.playerId, d.name, d.guest, d.userId, entry.rating, seatProfile(d, room.variant));
+    room.resetReady();
+    this.playerRoom.set(d.playerId, room.id);
+    socket.join(room.id);
   }
 
   /** Báo cho hai người đã được ghép rồi bắt đầu ván. */
@@ -645,6 +783,8 @@ export class GameServer {
   detach(playerId) {
     const room = this.roomOf(playerId);
     if (!room) return;
+    // Rời phòng ghép nhanh đang chờ thì cũng thôi tìm đối thủ.
+    this.removeFromQueue(playerId);
     const side = room.sideOf(playerId);
     clearTimeout(room.timers[side]);
     room.timers[side] = null;
@@ -662,7 +802,11 @@ export class GameServer {
       return seat && this.playerRoom.get(seat.playerId) === room.id;
     });
     if (!anyoneLeft) this.dropRoom(room);
-    else if (waiting) this.emitState(room);
+    else if (waiting) {
+      this.emitState(room);
+      // Phòng ghép nhanh: đối thủ rời trước khi bắt đầu thì người còn lại tiếp tục tìm đối thủ (hoặc chờ bot).
+      this.requeueQuickRoom(room);
+    }
   }
 
   /** Xoá phòng; khán giả còn lại được báo để app đóng màn hình xem. */
@@ -678,7 +822,32 @@ export class GameServer {
   // ------------------------------------------------- khán giả và chat
 
   /**
-   * Xem một phòng bằng mã phòng (ai biết mã là xem được; app công bố mã tuỳ người chơi). Khán giả nhận mọi sự kiện của
+   * Liệt kê tối đa 50 ván đang chơi và còn chỗ cho khán giả. Cả phòng ghép nhanh lẫn phòng tạo bằng mã
+   * đều nằm trong `rooms`, nên cùng xuất hiện mà không cần tin dữ liệu do client cung cấp.
+   */
+  listSpectatableRooms(payload, reply) {
+    let variant;
+    try {
+      variant = normalizeVariant(payload.variant);
+    } catch {
+      return reply(fail('bad_variant'));
+    }
+    const rooms = [...this.rooms.values()]
+      .filter((room) => room.variant === variant
+        && room.status === 'playing'
+        && room.isFull
+        && room.spectators.size < MAX_SPECTATORS)
+      .sort((a, b) => b.spectators.size - a.spectators.size
+        || (b.startedAt ?? 0) - (a.startedAt ?? 0)
+        || a.id.localeCompare(b.id))
+      .slice(0, 50)
+      .map((room) => room.toSpectatableRoom());
+    return reply(ok({ rooms }));
+  }
+
+  /**
+   * Xem một phòng bằng mã. Danh sách công khai chỉ đưa ra các phòng đang chơi; mã nhập trực tiếp vẫn cho phép xem
+   * phòng đang chờ hoặc vừa kết thúc. Khán giả nhận mọi sự kiện của
    * phòng (nước đi, kết quả, chat) nhưng không đi quân được. Khách xem được nhưng không chat được (cần tài khoản).
    */
   spectate(socket, payload, reply, expectedVariant = null) {
@@ -911,6 +1080,15 @@ export class GameServer {
     // Ghi xong (và đã cập nhật Elo) thì báo điểm mới cho hai bên; ván không tính điểm vẫn gửi rated:false để app thôi chờ.
     this.recorder?.record(room.toRecord(), (saved) => {
       const r = saved?.rating ?? null;
+      // Cập nhật Elo hiển thị (khung avatar) của tài khoản để ván tiếp theo vào phòng bằng mã dùng điểm mới,
+      // không phải chờ kết nối lại. Chỉ tài khoản có điểm mới (khách không có dòng rating trên server).
+      for (const side of SIDES) {
+        const after = r?.[side]?.after;
+        const seat = room.seats[side];
+        if (!seat || seat.guest || !Number.isFinite(after)) continue;
+        const data = this.sockets.get(seat.playerId)?.data;
+        if (data) (data.displayRatings ??= {})[room.variant] = after;
+      }
       this.io.to(room.id).emit('game:rating', {
         roomId: room.id,
         gameId: room.gameId,

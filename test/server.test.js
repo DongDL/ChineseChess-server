@@ -8,10 +8,11 @@ import { guestName } from '../src/game-server.js';
 
 let app;
 let url;
+let store;
 const clients = [];
 
 before(async () => {
-  const store = new MemoryStore();
+  store = new MemoryStore();
   // minBaseMs thấp để test hết giờ không phải chờ lâu
   app = createApp({
     graceMs: 400,
@@ -283,7 +284,11 @@ test('ghép trận nhanh: hai người xếp hàng được ghép vào cùng m�
   const a = await connect('player-A-008');
   const b = await connect('player-B-008');
   const first = await emit(a, 'queue:join');
-  assert.deepEqual(first, { ok: true, matched: false });
+  assert.equal(first.ok, true);
+  assert.equal(first.matched, false);
+  // Chưa có ai chờ: A tự mở phòng ghép nhanh và chờ trong đó; B ghép nhanh sau sẽ vào đúng phòng này.
+  assert.equal(first.state.status, 'waiting');
+  assert.equal(first.state.roomId, first.roomId);
 
   const foundA = waitFor(a, 'match:found');
   const startA = waitFor(a, 'game:start');
@@ -291,6 +296,8 @@ test('ghép trận nhanh: hai người xếp hàng được ghép vào cùng m�
   const second = await emit(b, 'queue:join');
   assert.equal(second.matched, true);
   const [fa, la, lb] = await Promise.all([foundA, startA, startB]);
+  assert.equal(fa.roomId, first.roomId, 'B vào phòng A đang chờ');
+  assert.equal(second.roomId, first.roomId);
   assert.equal(la.roomId, fa.roomId);
   assert.equal(lb.roomId, fa.roomId);
   // Ghép xong chưa bắt đầu: chờ cả hai bấm Sẵn sàng rồi mới chọn màu và xếp bàn.
@@ -561,10 +568,14 @@ test('hai chế độ cùng chơi: tài khoản (guest=false) đấu với khác
   const b = await connect('player-B-301', 'Khách Bình');
 
   const created = await emit(a, 'room:create', { side: 'red' });
-  assert.deepEqual(created.state.players.red, { name: 'An Nguyễn', connected: true, guest: false });
+  assert.deepEqual(created.state.players.red, {
+    name: 'An Nguyễn', connected: true, guest: false, rating: 1500, avatarUrl: null, avatarIndex: null,
+  });
 
   const joined = await emit(b, 'room:join', { roomId: created.roomId });
-  assert.deepEqual(joined.state.players.black, { name: 'Khách Bình', connected: true, guest: true });
+  assert.deepEqual(joined.state.players.black, {
+    name: 'Khách Bình', connected: true, guest: true, rating: 1500, avatarUrl: null, avatarIndex: null,
+  });
   assert.equal(joined.state.players.red.guest, false);
   await readyBoth(a, b);
 
@@ -578,6 +589,64 @@ test('hai chế độ cùng chơi: tài khoản (guest=false) đấu với khác
   const move = waitFor(b, 'game:move');
   assert.equal((await emit(a, 'game:move', { from: P(1, 7), to: P(4, 7) })).ok, true);
   assert.equal((await move).pieceId, 'red_cannon_0');
+});
+
+test('avatarIndex của khách: chỉ nhận số nguyên 0..11, sai thì null; không lưu CSDL', async () => {
+  const cases = [[0, 0], [11, 11], [-1, null], [12, null], ['3', null], [null, null], [2.5, null], [undefined, null]];
+  let i = 0;
+  for (const [sent, expected] of cases) {
+    const auth = { playerId: `avatar-guest-${i++}`, name: 'Khách Ảnh' };
+    if (sent !== undefined) auth.avatarIndex = sent;
+    const s = await connectWith(auth);
+    const created = await emit(s, 'room:create', { side: 'red' });
+    assert.equal(created.state.players.red.avatarIndex, expected, `avatarIndex=${JSON.stringify(sent)}`);
+    assert.equal(created.state.players.red.avatarUrl, null);
+    await emit(s, 'room:leave');
+    s.disconnect();
+  }
+});
+
+test('avatarUrl của tài khoản lấy từ CSDL (không tin client), chỉ nhận https://', async () => {
+  const good = await register('e2e_avatar', 'Có Ảnh');
+  store.users.get(good.user.id).avatarUrl = 'https://cdn.example.com/a.png';
+  const a = await connectWith({ token: good.token, avatarUrl: 'https://evil.example.com/x.png', avatarIndex: 5 });
+  const created = await emit(a, 'room:create', { side: 'red' });
+  assert.equal(created.state.players.red.avatarUrl, 'https://cdn.example.com/a.png');
+  assert.equal(created.state.players.red.avatarIndex, null); // tài khoản không dùng chỉ số khách
+  assert.equal(created.state.players.red.rating, 1500);
+
+  const bad = await register('e2e_avatar_http', 'Ảnh HTTP');
+  store.users.get(bad.user.id).avatarUrl = 'http://insecure.example.com/a.png';
+  const b = await connectWith({ token: bad.token });
+  const joined = await emit(b, 'room:join', { roomId: created.roomId });
+  assert.equal(joined.state.players.black.avatarUrl, null);
+  // Đối thủ thấy ảnh của nhau
+  assert.equal(joined.state.players.red.avatarUrl, 'https://cdn.example.com/a.png');
+});
+
+test('khi đối thủ vào phòng, state phát lại cho CẢ HAI kèm Elo của đối thủ (client đổi khung avatar)', async () => {
+  const reg = await register('e2e_tier', 'Cao Thủ');
+  const me = store.users.get(reg.user.id);
+  me.rating = 1750; // Elo hiện có của tài khoản (kho bộ nhớ đọc lại qua getRating)
+  me.ratedGames = 30;
+
+  const guest = await connectWith({ playerId: 'tier-guest-0001', name: 'Khách Chờ', rating: 1900 });
+  const created = await emit(guest, 'room:create', { side: 'red' });
+  // Phòng chờ: ghế đối thủ còn trống.
+  assert.equal(created.state.players.black, null);
+
+  const pushed = waitFor(guest, 'game:start');
+  const acct = await connectWith({ token: reg.token });
+  const joined = await emit(acct, 'room:join', { roomId: created.roomId });
+  assert.equal(joined.state.players.black.rating, 1750);
+
+  // Người đang chờ nhận state mới có Elo của người vừa vào.
+  const state = await pushed;
+  assert.equal(state.players.black.rating, 1750);
+  assert.equal(state.players.black.guest, false);
+  // Điểm khách do khách tự khai vẫn được gửi (client vẫn vẽ khung Fresher cho khách).
+  assert.equal(state.players.red.rating, 1900);
+  assert.equal(state.players.red.guest, true);
 });
 
 test('token sai / đã đăng xuất / không phải chuỗi bị từ chối, KHÔNG rơi về chế độ khách', async () => {

@@ -5,10 +5,10 @@
 // `release(room)`, `dispose()`. BotManager chỉ đọc/ghi các cấu trúc mà matchEntry vẫn dùng (`rooms`, `playerRoom`,
 // `sockets`, `queue`) và KHÔNG đăng ký bot vào `sockets`/`playerRoom` (nhờ vậy detach không coi bot là "còn người").
 
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { DEFAULT_RATING, MIN_RATING } from '../elo.js';
 import { SIDE, VARIANT } from '../engine.js';
-import { Room, generateRoomId } from '../room.js';
+import { AVATAR_COUNT, Room, generateRoomId, seatProfile } from '../room.js';
 import { pickLevel } from './bot-level.js';
 import { BotPlayer, REAL_TIMERS, randInt } from './bot-player.js';
 import { botConfigFromEnv, nameKey } from './config.js';
@@ -117,7 +117,11 @@ export class BotManager {
     if ((entry.variant ?? VARIANT.XIANGQI) !== VARIANT.XIANGQI) return null; // Cờ Úp không bao giờ có bot (R1.4)
     const socket = server.sockets.get(entry.playerId);
     if (!socket) return null; // người chơi đã ngắt kết nối
-    if (server.roomOf(entry.playerId)) return null; // đã vào phòng khác
+    // Người đang ngồi một mình trong phòng ghép nhanh của mình: bot vào ghế trống của phòng đó.
+    // Không có phòng (mục chờ kiểu cũ): tạo phòng mới cho hai bên. Đã ở phòng khác thì từ chối.
+    const quickRoom = entry.roomId ? server.ownQuickRoom?.(entry) ?? null : null;
+    if (entry.roomId && !quickRoom) return null;
+    if (!quickRoom && server.roomOf(entry.playerId)) return null; // đã vào phòng khác
 
     const human = socket.data;
     const name = this.#freeName(new Set([nameKey(human.name)]));
@@ -130,20 +134,31 @@ export class BotManager {
     let botId = this.#createId();
     while (server.sockets.has(botId) || server.playerRoom.has(botId)) botId = this.#createId();
 
-    const room = new Room(generateRoomId((id) => server.rooms.has(id)), entry.timeControl ?? null, {
-      variant: VARIANT.XIANGQI,
-      randomSide: true,
-    });
-    const humanSide = this.#rng() < 0.5 ? SIDE.RED : SIDE.BLACK;
-    const botSide = humanSide === SIDE.RED ? SIDE.BLACK : SIDE.RED;
-    room.seat(humanSide, human.playerId, human.name, human.guest, human.userId, entry.rating);
-    room.seat(botSide, botId, name, true, null, botRating);
+    let room = quickRoom;
+    let botSide;
+    if (room) {
+      [botSide] = room.freeSides();
+      room.resetReady();
+    } else {
+      room = new Room(generateRoomId((id) => server.rooms.has(id)), entry.timeControl ?? null, {
+        variant: VARIANT.XIANGQI,
+        randomSide: true,
+      });
+      const humanSide = this.#rng() < 0.5 ? SIDE.RED : SIDE.BLACK;
+      botSide = humanSide === SIDE.RED ? SIDE.BLACK : SIDE.RED;
+      room.seat(humanSide, human.playerId, human.name, human.guest, human.userId, entry.rating,
+        seatProfile(human, VARIANT.XIANGQI));
+    }
+    // Bot đóng vai khách nên cũng có avatar mặc định ngẫu nhiên 0..11 như khách thật (không lộ là bot qua avatarIndex null).
+    room.seat(botSide, botId, name, true, null, botRating, { avatarIndex: randomInt(AVATAR_COUNT) });
     // Cờ nội bộ: publicSeat/toState/toRecord chỉ chép trường cố định nên cờ này không ra ngoài (R6.1).
     room.seats[botSide].bot = true;
 
-    server.rooms.set(room.id, room);
-    server.playerRoom.set(human.playerId, room.id);
-    socket.join(room.id);
+    if (!quickRoom) {
+      server.rooms.set(room.id, room);
+      server.playerRoom.set(human.playerId, room.id);
+      socket.join(room.id);
+    }
 
     const bot = new BotPlayer({
       server, room, playerId: botId, level, pool: this.#pool, timers: this.#timers, rng: this.#rng, log: this.#log,

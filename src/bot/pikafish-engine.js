@@ -9,7 +9,7 @@
 //   nhận lỗi 'engine_died', `alive=false`. Việc khởi động lại do PikafishPool quyết định.
 
 import { spawn } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 export const MAX_STDOUT_BUFFER = 1024 * 1024; // 1 MB cho phần dòng chưa kết thúc
@@ -167,6 +167,7 @@ export class PikafishEngine {
     } catch (err) {
       throw new EngineError('engine_not_found', `không tìm thấy binary Pikafish tại "${this.#path}" (${err.message})`);
     }
+    this.#ensureExecutable();
     if (this.#nnuePath) {
       try {
         if (!statSync(this.#nnuePath).isFile()) throw new Error('không phải file');
@@ -303,6 +304,22 @@ export class PikafishEngine {
       this.#log.warn('Pikafish: engine không có UCI_LimitStrength/UCI_Elo, bỏ qua uciElo');
     }
     this.#levelKey = key;
+  }
+
+  // Linux/macOS: binary lấy từ git/zip thường mất quyền thực thi (git lưu mode 100644) → spawn lỗi EACCES.
+  // Thử tự thêm quyền x; không được thì để spawn báo lỗi như cũ. Windows không cần.
+  #ensureExecutable() {
+    if (process.platform === 'win32' || this.#spawnFn !== spawn) return;
+    try {
+      accessSync(this.#path, fsConstants.X_OK);
+    } catch {
+      try {
+        chmodSync(this.#path, statSync(this.#path).mode | 0o111);
+        this.#log.warn({ path: this.#path }, 'Pikafish: binary thiếu quyền thực thi, đã chmod +x');
+      } catch (err) {
+        this.#log.error({ path: this.#path, err: err.message }, 'Pikafish: binary thiếu quyền thực thi, chmod lỗi');
+      }
+    }
   }
 
   #setOption(name, value) {

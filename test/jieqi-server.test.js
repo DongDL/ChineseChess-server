@@ -170,8 +170,13 @@ test('state/move/reconnect/spectator và game_over luôn giữ bí mật', async
 
 test('matchmaking cô lập Xiangqi và Jieqi', async () => {
   const x = await connect(); const j1 = await connect(); const j2 = await connect();
-  assert.deepEqual(await emit(x, 'queue:join', {}), { ok: true, matched: false });
-  assert.deepEqual(await emit(j1, 'jieqi:queue_join', {}), { ok: true, matched: false, variant: 'jieqi' });
+  const qx = await emit(x, 'queue:join', {});
+  assert.equal(qx.matched, false);
+  assert.equal('variant' in qx, false);
+  const q1 = await emit(j1, 'jieqi:queue_join', {});
+  assert.equal(q1.matched, false);
+  assert.equal(q1.variant, 'jieqi');
+  assert.equal(q1.state.variant, 'jieqi');
   const found = waitFor(j1, 'jieqi:match_found');
   const matched = await emit(j2, 'jieqi:queue_join', {});
   assert.equal(matched.matched, true);
